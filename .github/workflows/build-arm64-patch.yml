@@ -10,6 +10,10 @@ on:
         description: '上游版本 tag（如 v3.0.3；留空则自动获取最新 Release）'
         required: false
         default: ''
+      release_tag:
+        description: '本仓库发布 Release tag（如 v3.0.3-arm64.2；留空则与上游 tag 相同）'
+        required: false
+        default: ''
       force_rebuild:
         description: '即使本仓库已存在同 tag Release 也强制重新构建并更新'
         type: boolean
@@ -27,33 +31,44 @@ jobs:
   check-upstream:
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.resolve.outputs.tag }}
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
       should_build: ${{ steps.resolve.outputs.should_build }}
     steps:
-      - name: Resolve upstream release tag
+      - name: Resolve upstream and release tags
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.upstream_tag }}
+          INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
         run: |
           set -euo pipefail
-          if [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
+          if [ -n "$INPUT_UPSTREAM_TAG" ]; then
+            UPSTREAM_TAG="$INPUT_UPSTREAM_TAG"
           else
-            TAG="$(gh api repos/julixian/LocaleEmulatorPlus/releases/latest --jq .tag_name)"
+            UPSTREAM_TAG="$(gh api repos/julixian/LocaleEmulatorPlus/releases/latest --jq .tag_name)"
           fi
-          echo "Upstream tag: $TAG"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [ -n "$INPUT_RELEASE_TAG" ]; then
+            RELEASE_TAG="$INPUT_RELEASE_TAG"
+          else
+            RELEASE_TAG="$UPSTREAM_TAG"
+          fi
+
+          echo "Upstream tag: $UPSTREAM_TAG"
+          echo "Release tag:  $RELEASE_TAG"
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
 
           if [ "$FORCE_REBUILD" = "true" ]; then
             echo "Force rebuild enabled."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-          elif gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "Release $TAG already exists in ${{ github.repository }}, skipping build."
+          elif gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists in ${{ github.repository }}, skipping build."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Release $TAG not found in ${{ github.repository }}, will build."
+            echo "Release $RELEASE_TAG not found in ${{ github.repository }}, will build."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -65,11 +80,11 @@ jobs:
       - name: Checkout patch repo
         uses: actions/checkout@v4
 
-      - name: Checkout upstream julixian/LocaleEmulatorPlus (${{ needs.check-upstream.outputs.tag }})
+      - name: Checkout upstream julixian/LocaleEmulatorPlus (${{ needs.check-upstream.outputs.upstream_tag }})
         uses: actions/checkout@v4
         with:
           repository: julixian/LocaleEmulatorPlus
-          ref: ${{ needs.check-upstream.outputs.tag }}
+          ref: ${{ needs.check-upstream.outputs.upstream_tag }}
           path: upstream
 
       - name: Setup Python
@@ -100,7 +115,7 @@ jobs:
           python scripts/build_arm64_patch.py `
             --upstream-dir upstream `
             --out-dir out `
-            --tag "${{ needs.check-upstream.outputs.tag }}" `
+            --tag "${{ needs.check-upstream.outputs.release_tag }}" `
             --profile release
 
       - name: Inspect PE headers and COM exports
@@ -121,7 +136,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LEPShellExt-arm64-patch-${{ needs.check-upstream.outputs.tag }}
+          name: LEPShellExt-arm64-patch-${{ needs.check-upstream.outputs.release_tag }}
           path: |
             out/LEPShellExt-arm64-patch-*.zip
             out/SHA256SUMS.txt
@@ -130,34 +145,37 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.check-upstream.outputs.tag }}
+          UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.check-upstream.outputs.release_tag }}
         run: |
-          $zipFile = "out\LEPShellExt-arm64-patch-$env:TAG.zip"
+          $zipFile = "out\LEPShellExt-arm64-patch-$env:RELEASE_TAG.zip"
           $sumFile = "out\SHA256SUMS.txt"
           $notes = @"
-          适用于 **Windows on ARM (ARM64)** 设备的 [julixian/LocaleEmulatorPlus $env:TAG](https://github.com/julixian/LocaleEmulatorPlus/releases/tag/$env:TAG) 右键菜单轻量覆盖补丁。
+          适用于 **Windows on ARM (ARM64)** 设备的 [julixian/LocaleEmulatorPlus $env:UPSTREAM_TAG](https://github.com/julixian/LocaleEmulatorPlus/releases/tag/$env:UPSTREAM_TAG) 右键菜单轻量覆盖补丁（Release: ``$env:RELEASE_TAG``）。
 
-          ### 包含文件
-          - ``LEPShellExt.dll``：原生 ARM64 编译的 COM ``IExplorerCommand`` 右键菜单扩展（已修复 Win11 稀疏包身份继承导致的 ARM64 右键启动 x86 程序 ``NTSTATUS = 0x8000000D`` 问题）
-          - ``LEPShellExt.msix``：``ProcessorArchitecture="arm64"`` 的 Windows 11 稀疏包（已签名）
+          ### 包含文件与特性
+          - ``LEPShellExt.dll``：原生 ARM64 编译的 COM ``IExplorerCommand`` 右键菜单扩展
+            - 通过桌面 ``explorer.exe``（``IShellDispatch2::ShellExecute``）脱离 MSIX 稀疏包身份拉起 ``LEP.exe``，避免 ``NTSTATUS = 0x8000000D``
+            - 右键运行 32 位 x86 目标程序前，自动检测 PE 架构（仅限 ``IMAGE_FILE_MACHINE_I386``，不触碰 x64/ARM64 及系统目录程序），免管理员无损写入 ``HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers`` 的 ``ARM64CHPEDISABLED``（覆盖 ``LEPHelper_x86.exe`` 与目标 x86 程序），首次运行即生效
+          - ``LEPShellExt.msix``：``ProcessorArchitecture="arm64"`` 的 Windows 11 稀疏包（已签名，已声明 ``desktop6:RegistryWriteVirtualization=disabled`` 确保 ``HKCU`` 写入直达真实注册表）
           - ``LEPShellExt.cer``：对应自签名公钥证书
 
           ### 使用方法
           1. 从上游下载原版便携包（原生 Win32 便携版或 Fluent 便携版均可）并解压。
           2. 若之前已启用过右键菜单，请先卸载右键菜单并重启资源管理器，以解除旧 ``LEPShellExt.dll`` 占用。
-          3. 下载本 Release 中的 ``LEPShellExt-arm64-patch-$env:TAG.zip``，将里面的 3 个文件直接覆盖到原版解压目录。
+          3. 下载本 Release 中的 ``LEPShellExt-arm64-patch-$env:RELEASE_TAG.zip``，将里面的 3 个文件直接覆盖到原版解压目录。
           4. 打开原版 ``LEP.exe`` 或 ``LEPWinUI.exe``，进入「右键菜单」页面重新点击启用（经典右键菜单 / Windows 11 一级右键菜单均支持）。
           "@
 
           $notesFile = "out\RELEASE_NOTES.md"
           Set-Content -Path $notesFile -Value $notes -Encoding UTF8
 
-          gh release view $env:TAG *> $null
+          gh release view $env:RELEASE_TAG *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TAG $zipFile $sumFile --clobber
-            gh release edit $env:TAG --title "LocaleEmulatorPlus $env:TAG - ARM64 ShellExt Patch" --notes-file $notesFile
+            gh release upload $env:RELEASE_TAG $zipFile $sumFile --clobber
+            gh release edit $env:RELEASE_TAG --title "LocaleEmulatorPlus $env:RELEASE_TAG - ARM64 ShellExt Patch" --notes-file $notesFile
           } else {
-            gh release create $env:TAG $zipFile $sumFile `
-              --title "LocaleEmulatorPlus $env:TAG - ARM64 ShellExt Patch" `
+            gh release create $env:RELEASE_TAG $zipFile $sumFile `
+              --title "LocaleEmulatorPlus $env:RELEASE_TAG - ARM64 ShellExt Patch" `
               --notes-file $notesFile
           }

@@ -330,6 +330,188 @@ def patch_shell_ext_for_package_breakaway(upstream_dir: Path) -> None:
     print(f"[patch] Patched {cpp_path.name} with Desktop Explorer package-breakaway launch", flush=True)
 
 
+def patch_shell_ext_for_arm64_x86_compat(upstream_dir: Path) -> None:
+    """Auto-enable ARM64CHPEDISABLED in HKCU AppCompatFlags\\Layers for x86 targets.
+
+    Before launching a 32-bit x86 executable via the right-click menu on Windows
+    on ARM, automatically merge ARM64CHPEDISABLED into HKCU\\...\\AppCompatFlags\\Layers
+    for both LEPHelper_x86.exe and the resolved target x86 executable. Strictly
+    checks PE Machine == IMAGE_FILE_MACHINE_I386 (PeArch::X86) so x64 / ARM64
+    binaries are never touched, and skips executables under %SystemRoot%.
+    """
+    cpp_path = upstream_dir / "LEPShellExt" / "ExplorerCommand.cpp"
+    cpp = cpp_path.read_text(encoding="utf-8")
+    if "prepareArm64X86CompatIfNeeded" in cpp:
+        print(f"[patch] {cpp_path.name} already contains ARM64 x86 CHPE compat patch", flush=True)
+        return
+
+    helper_anchor = "    void launchLepExe("
+    helper_code = """    bool isUnderWindowsDirectory(const fs::path& filePath)
+    {
+        wchar_t winDirBuf[MAX_PATH]{};
+        const UINT len = GetWindowsDirectoryW(winDirBuf, MAX_PATH);
+        if (len == 0 || len >= MAX_PATH) {
+            return false;
+        }
+        std::wstring winDir = toLowerW(std::wstring(winDirBuf, len));
+        while (!winDir.empty() && (winDir.back() == L'\\\\' || winDir.back() == L'/')) {
+            winDir.pop_back();
+        }
+        std::wstring target = toLowerW(filePath.wstring());
+        return target.size() > winDir.size() &&
+            target.starts_with(winDir) &&
+            (target[winDir.size()] == L'\\\\' || target[winDir.size()] == L'/');
+    }
+
+    bool ensureArm64ChpeDisabledForExe(const fs::path& exePath)
+    {
+        std::error_code ec;
+        fs::path absPath = fs::absolute(exePath, ec);
+        if (ec || absPath.empty()) {
+            absPath = exePath;
+        }
+        absPath.make_preferred();
+        if (!fs::is_regular_file(absPath, ec)) {
+            return false;
+        }
+        if (detectPeArchitecture(absPath) != PeArch::X86) {
+            return false;
+        }
+        if (isUnderWindowsDirectory(absPath)) {
+            return false;
+        }
+
+        const std::wstring valueName = absPath.wstring();
+        constexpr const wchar_t* kLayersSubKey =
+            L"Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\AppCompatFlags\\\\Layers";
+        constexpr std::wstring_view kFlag = L"ARM64CHPEDISABLED";
+
+        HKEY hKey = nullptr;
+        const LONG openRc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            kLayersSubKey,
+            0, nullptr, 0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
+            nullptr, &hKey, nullptr);
+        if (openRc != ERROR_SUCCESS || !hKey) {
+            return false;
+        }
+
+        std::wstring existing;
+        DWORD regType = 0;
+        DWORD byteLen = 0;
+        if (RegQueryValueExW(hKey, valueName.c_str(), nullptr, &regType, nullptr, &byteLen) == ERROR_SUCCESS &&
+            (regType == REG_SZ || regType == REG_EXPAND_SZ) &&
+            byteLen >= sizeof(wchar_t))
+        {
+            std::wstring buf(byteLen / sizeof(wchar_t), L'\\0');
+            if (RegQueryValueExW(
+                    hKey, valueName.c_str(), nullptr, &regType,
+                    reinterpret_cast<BYTE*>(buf.data()), &byteLen) == ERROR_SUCCESS)
+            {
+                while (!buf.empty() && buf.back() == L'\\0') {
+                    buf.pop_back();
+                }
+                existing = std::move(buf);
+            }
+        }
+
+        bool alreadySet = false;
+        for (size_t pos = 0; pos < existing.size(); ) {
+            while (pos < existing.size() && (existing[pos] == L' ' || existing[pos] == L'\\t')) {
+                ++pos;
+            }
+            const size_t start = pos;
+            while (pos < existing.size() && existing[pos] != L' ' && existing[pos] != L'\\t') {
+                ++pos;
+            }
+            if (pos > start && equalsIgnoreCaseW(std::wstring_view(existing).substr(start, pos - start), kFlag)) {
+                alreadySet = true;
+                break;
+            }
+        }
+
+        bool ok = true;
+        if (!alreadySet) {
+            std::wstring updated = trimW(existing);
+            if (updated.empty()) {
+                updated = L"~ ARM64CHPEDISABLED";
+            }
+            else {
+                updated += L" ARM64CHPEDISABLED";
+            }
+            const DWORD writeBytes = static_cast<DWORD>((updated.size() + 1) * sizeof(wchar_t));
+            ok = (RegSetValueExW(
+                hKey, valueName.c_str(), 0, REG_SZ,
+                reinterpret_cast<const BYTE*>(updated.c_str()), writeBytes) == ERROR_SUCCESS);
+        }
+
+        RegCloseKey(hKey);
+        return ok;
+    }
+
+    void prepareArm64X86CompatIfNeeded(const fs::path& appDir, const fs::path& targetPath)
+    {
+        if (targetPath.empty()) {
+            return;
+        }
+        std::error_code ec;
+        fs::path actualTarget = fs::absolute(targetPath, ec);
+        if (ec || actualTarget.empty()) {
+            actualTarget = targetPath;
+        }
+        if (equalsIgnoreCaseW(actualTarget.extension().wstring(), L".lnk")) {
+            if (const auto lnk = resolveShortcutTarget(actualTarget); lnk && !lnk->targetPath.empty()) {
+                actualTarget = lnk->targetPath;
+            }
+        }
+        fs::path executable = actualTarget;
+        if (!equalsIgnoreCaseW(actualTarget.extension().wstring(), L".exe")) {
+            if (const auto assoc = resolveFileAssociation(actualTarget); assoc && !assoc->executablePath.empty()) {
+                executable = assoc->executablePath;
+            }
+            else {
+                return;
+            }
+        }
+        if (detectPeArchitecture(executable) != PeArch::X86) {
+            return;
+        }
+        ensureArm64ChpeDisabledForExe(appDir / L"LEPHelper_x86.exe");
+        ensureArm64ChpeDisabledForExe(executable);
+    }
+
+    void launchLepExe("""
+    if helper_anchor not in cpp:
+        raise RuntimeError(f"Expected launchLepExe anchor not found in {cpp_path}")
+    cpp = cpp.replace(helper_anchor, helper_code, 1)
+
+    global_anchor = """            case SubAction::RunWithGlobalProfile:
+                if (!target.empty()) {
+                    launchLepExe("""
+    global_replace = """            case SubAction::RunWithGlobalProfile:
+                if (!target.empty()) {
+                    prepareArm64X86CompatIfNeeded(m_appDir, target);
+                    launchLepExe("""
+    if global_anchor not in cpp:
+        raise RuntimeError(f"Expected RunWithGlobalProfile anchor not found in {cpp_path}")
+    cpp = cpp.replace(global_anchor, global_replace, 1)
+
+    app_anchor = """            case SubAction::RunWithAppProfile:
+                if (!target.empty()) {
+                    if (!m_spec.profileName.empty()) {"""
+    app_replace = """            case SubAction::RunWithAppProfile:
+                if (!target.empty()) {
+                    prepareArm64X86CompatIfNeeded(m_appDir, target);
+                    if (!m_spec.profileName.empty()) {"""
+    if app_anchor not in cpp:
+        raise RuntimeError(f"Expected RunWithAppProfile anchor not found in {cpp_path}")
+    cpp = cpp.replace(app_anchor, app_replace, 1)
+
+    cpp_path.write_text(cpp, encoding="utf-8")
+    print(f"[patch] Patched {cpp_path.name} with auto ARM64CHPEDISABLED for x86 targets", flush=True)
+
+
 def find_built_dll(upstream_dir: Path) -> Path:
     target_dir = upstream_dir / "target" / kTargetTriple
     candidates = sorted(
@@ -397,6 +579,57 @@ def prepare_signing_cert(
     return pfx_path, cer_path, password
 
 
+def patch_sparse_manifest_for_arm64(manifest_text: str, manifest_src: Path) -> str:
+    """Rewrite sparse AppxManifest to ARM64 and disable HKCU write virtualization."""
+    arm64_manifest, replaced = re.subn(
+        r'ProcessorArchitecture\s*=\s*"x64"',
+        'ProcessorArchitecture="arm64"',
+        manifest_text,
+        count=1,
+    )
+    if replaced != 1:
+        raise RuntimeError(
+            f'Failed to rewrite ProcessorArchitecture="x64" -> "arm64" in {manifest_src}'
+        )
+
+    if "xmlns:desktop6=" not in arm64_manifest:
+        ns_anchor = 'xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"'
+        if ns_anchor not in arm64_manifest:
+            raise RuntimeError(f"Expected desktop5 namespace anchor not found in {manifest_src}")
+        arm64_manifest = arm64_manifest.replace(
+            ns_anchor,
+            ns_anchor
+            + '\n  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"',
+            1,
+        )
+
+    ign_match = re.search(r'IgnorableNamespaces\s*=\s*"([^"]+)"', arm64_manifest)
+    if not ign_match:
+        raise RuntimeError(f"Expected IgnorableNamespaces attribute not found in {manifest_src}")
+    ign_tokens = ign_match.group(1).split()
+    if "desktop6" not in ign_tokens:
+        ign_tokens.append("desktop6")
+        arm64_manifest = (
+            arm64_manifest[: ign_match.start(1)]
+            + " ".join(ign_tokens)
+            + arm64_manifest[ign_match.end(1) :]
+        )
+
+    if "RegistryWriteVirtualization" not in arm64_manifest:
+        # Must precede uap10:AllowExternalContent per Windows 10/11 AppxManifest XSD sequence.
+        ext_anchor = "<uap10:AllowExternalContent>"
+        if ext_anchor not in arm64_manifest:
+            raise RuntimeError(f"Expected {ext_anchor} anchor not found in {manifest_src}")
+        arm64_manifest = arm64_manifest.replace(
+            ext_anchor,
+            "<desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>\n    "
+            + ext_anchor,
+            1,
+        )
+
+    return arm64_manifest
+
+
 def build_arm64_sparse_package(
     upstream_dir: Path,
     work_dir: Path,
@@ -410,16 +643,7 @@ def build_arm64_sparse_package(
 
     manifest_src = upstream_dir / "packaging" / "AppxManifest.sparse.xml"
     manifest_text = manifest_src.read_text(encoding="utf-8")
-    arm64_manifest, replaced = re.subn(
-        r'ProcessorArchitecture\s*=\s*"x64"',
-        'ProcessorArchitecture="arm64"',
-        manifest_text,
-        count=1,
-    )
-    if replaced != 1:
-        raise RuntimeError(
-            f'Failed to rewrite ProcessorArchitecture="x64" -> "arm64" in {manifest_src}'
-        )
+    arm64_manifest = patch_sparse_manifest_for_arm64(manifest_text, manifest_src)
 
     publisher = extract_manifest_publisher(arm64_manifest)
 
@@ -466,12 +690,14 @@ def build_arm64_sparse_package(
     run_cmd(sign_cmd, work_dir)
     shutil.copy2(cer_src, cer_out)
 
-    # Verify the generated MSIX contains ProcessorArchitecture="arm64"
+    # Verify the generated MSIX contains ProcessorArchitecture="arm64" and disabled registry virtualization
     with zipfile.ZipFile(msix_out, "r") as zf:
         packed_manifest = zf.read("AppxManifest.xml").decode("utf-8")
         if 'ProcessorArchitecture="arm64"' not in packed_manifest:
             raise RuntimeError("Packed MSIX AppxManifest.xml does not contain arm64 architecture")
-    print(f"[verify] {msix_out.name} verified as arm64 sparse package", flush=True)
+        if "<desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>" not in packed_manifest:
+            raise RuntimeError("Packed MSIX AppxManifest.xml does not disable RegistryWriteVirtualization")
+    print(f"[verify] {msix_out.name} verified as arm64 sparse package (RegistryWriteVirtualization=disabled)", flush=True)
 
 
 def sha256_file(path: Path) -> str:
@@ -520,6 +746,7 @@ def main(argv: list[str] | None = None) -> int:
 
     patch_mcpp_toml_for_arm64(upstream_dir)
     patch_shell_ext_for_package_breakaway(upstream_dir)
+    patch_shell_ext_for_arm64_x86_compat(upstream_dir)
 
     print(f"=== Building lep-shell-ext for {kTargetTriple} ({args.profile}) ===", flush=True)
     run_cmd(
