@@ -138,7 +138,7 @@ jobs:
           适用于 **Windows on ARM (ARM64)** 设备的 [julixian/LocaleEmulatorPlus $env:TAG](https://github.com/julixian/LocaleEmulatorPlus/releases/tag/$env:TAG) 右键菜单轻量覆盖补丁。
 
           ### 包含文件
-          - ``LEPShellExt.dll``：原生 ARM64 编译的 COM ``IExplorerCommand`` 右键菜单扩展
+          - ``LEPShellExt.dll``：原生 ARM64 编译的 COM ``IExplorerCommand`` 右键菜单扩展（已修复 Win11 稀疏包身份继承导致的 ARM64 右键启动 x86 程序 ``NTSTATUS = 0x8000000D`` 问题）
           - ``LEPShellExt.msix``：``ProcessorArchitecture="arm64"`` 的 Windows 11 稀疏包（已签名）
           - ``LEPShellExt.cer``：对应自签名公钥证书
 

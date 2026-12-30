@@ -117,6 +117,219 @@ def patch_mcpp_toml_for_arm64(upstream_dir: Path) -> None:
         print(f"[patch] Leaving {kTargetTriple} target to auto-detect host MSVC ARM64 sysroot", flush=True)
 
 
+def patch_shell_ext_for_package_breakaway(upstream_dir: Path) -> None:
+    """Patch LEPShellExt to launch LEP.exe via unpackaged Desktop Explorer.
+
+    When invoked from the Win11 sparse-package context menu (dllhost.exe),
+    CreateProcessW on LEP.exe / LEPHelper_x86.exe inside ExternalLocation causes
+    them to inherit the MSIX sparse package identity. On Windows on ARM, Windows
+    ignores Win32 AppCompatFlags\\Layers emulation settings (such as "Disable
+    hybrid execution mode" / CHPE) for packaged processes, causing
+    LEPHelper_x86.exe and the unpackaged target x86 process to load different
+    ntdll.dll images (SyChpe32 vs SysWOW64) and fail with STATUS_PARTIAL_COPY
+    (0x8000000D). Delegating launch to unpackaged explorer.exe via
+    IShellDispatch2::ShellExecute ensures LEP.exe runs completely unpackaged.
+    """
+    shell_toml_path = upstream_dir / "LEPShellExt" / "mcpp.toml"
+    shell_toml = shell_toml_path.read_text(encoding="utf-8")
+    if '"-loleaut32"' not in shell_toml:
+        anchor = '  "-lole32",'
+        if anchor not in shell_toml:
+            raise RuntimeError(f"Expected ldflags anchor not found in {shell_toml_path}")
+        shell_toml = shell_toml.replace(anchor, f'{anchor}\n  "-loleaut32",', 1)
+        shell_toml_path.write_text(shell_toml, encoding="utf-8")
+        print(f"[patch] Linked oleaut32 in {shell_toml_path.name}", flush=True)
+
+    cpp_path = upstream_dir / "LEPShellExt" / "ExplorerCommand.cpp"
+    cpp = cpp_path.read_text(encoding="utf-8")
+    if "launchViaDesktopExplorer" in cpp:
+        print(f"[patch] {cpp_path.name} already contains package-breakaway patch", flush=True)
+        return
+
+    include_anchor = "#include <shellapi.h>"
+    include_insert = (
+        "#include <shellapi.h>\n"
+        '#pragma push_macro("ShellExecute")\n'
+        "#undef ShellExecute\n"
+        "#include <ShlObj.h>\n"
+        "#include <ExDisp.h>\n"
+        "#include <ShlDisp.h>\n"
+        "#include <OleAuto.h>\n"
+        '#pragma pop_macro("ShellExecute")'
+    )
+    if include_anchor not in cpp:
+        raise RuntimeError(f"Expected include anchor not found in {cpp_path}")
+    cpp = cpp.replace(include_anchor, include_insert, 1)
+
+    helper_anchor = "    void launchLepExe("
+    helper_code = """    bool isRunningInPackage()
+    {
+        using GetCurrentPackageFamilyNameFn = LONG(WINAPI*)(UINT32*, PWSTR);
+        const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        if (!hKernel32) {
+            return false;
+        }
+        const auto fn = reinterpret_cast<GetCurrentPackageFamilyNameFn>(
+            GetProcAddress(hKernel32, "GetCurrentPackageFamilyName"));
+        if (!fn) {
+            return false;
+        }
+        UINT32 length = 0;
+        const LONG rc = fn(&length, nullptr);
+        return rc == ERROR_INSUFFICIENT_BUFFER && length > 1;
+    }
+
+    bool launchViaDesktopExplorer(
+        const std::wstring& exePath,
+        const std::wstring& arguments,
+        const std::wstring& workDir)
+    {
+        IShellWindows* pShellWindows = nullptr;
+        HRESULT hr = CoCreateInstance(
+            CLSID_ShellWindows,
+            nullptr,
+            CLSCTX_LOCAL_SERVER,
+            IID_PPV_ARGS(&pShellWindows));
+        if (FAILED(hr) || !pShellWindows) {
+            return false;
+        }
+
+        VARIANT vEmpty{};
+        VariantInit(&vEmpty);
+        VARIANT vLoc{};
+        VariantInit(&vLoc);
+        vLoc.vt = VT_I4;
+        vLoc.lVal = CSIDL_DESKTOP;
+
+        long hwnd = 0;
+        IDispatch* pDisp = nullptr;
+        hr = pShellWindows->FindWindowSW(
+            &vLoc,
+            &vEmpty,
+            SWC_DESKTOP,
+            &hwnd,
+            SWFO_NEEDDISPATCH,
+            &pDisp);
+        pShellWindows->Release();
+        if (FAILED(hr) || !pDisp) {
+            return false;
+        }
+
+        IServiceProvider* pServiceProvider = nullptr;
+        hr = pDisp->QueryInterface(IID_PPV_ARGS(&pServiceProvider));
+        pDisp->Release();
+        if (FAILED(hr) || !pServiceProvider) {
+            return false;
+        }
+
+        IShellBrowser* pShellBrowser = nullptr;
+        hr = pServiceProvider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&pShellBrowser));
+        pServiceProvider->Release();
+        if (FAILED(hr) || !pShellBrowser) {
+            return false;
+        }
+
+        IShellView* pShellView = nullptr;
+        hr = pShellBrowser->QueryActiveShellView(&pShellView);
+        pShellBrowser->Release();
+        if (FAILED(hr) || !pShellView) {
+            return false;
+        }
+
+        IDispatch* pBgDisp = nullptr;
+        hr = pShellView->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&pBgDisp));
+        pShellView->Release();
+        if (FAILED(hr) || !pBgDisp) {
+            return false;
+        }
+
+        IShellFolderViewDual* pFolderView = nullptr;
+        hr = pBgDisp->QueryInterface(IID_PPV_ARGS(&pFolderView));
+        pBgDisp->Release();
+        if (FAILED(hr) || !pFolderView) {
+            return false;
+        }
+
+        IDispatch* pAppDisp = nullptr;
+        hr = pFolderView->get_Application(&pAppDisp);
+        pFolderView->Release();
+        if (FAILED(hr) || !pAppDisp) {
+            return false;
+        }
+
+        IShellDispatch2* pShellDispatch = nullptr;
+        hr = pAppDisp->QueryInterface(IID_PPV_ARGS(&pShellDispatch));
+        pAppDisp->Release();
+        if (FAILED(hr) || !pShellDispatch) {
+            return false;
+        }
+
+        BSTR bFile = SysAllocString(exePath.c_str());
+        if (!bFile) {
+            pShellDispatch->Release();
+            return false;
+        }
+
+        VARIANT vArgs{};
+        VariantInit(&vArgs);
+        if (!arguments.empty()) {
+            vArgs.vt = VT_BSTR;
+            vArgs.bstrVal = SysAllocString(arguments.c_str());
+        }
+
+        VARIANT vDir{};
+        VariantInit(&vDir);
+        if (!workDir.empty()) {
+            vDir.vt = VT_BSTR;
+            vDir.bstrVal = SysAllocString(workDir.c_str());
+        }
+
+        VARIANT vVerb{};
+        VariantInit(&vVerb);
+        vVerb.vt = VT_BSTR;
+        vVerb.bstrVal = SysAllocString(L"open");
+
+        VARIANT vShow{};
+        VariantInit(&vShow);
+        vShow.vt = VT_I4;
+        vShow.lVal = SW_SHOWNORMAL;
+
+        AllowSetForegroundWindow(ASFW_ANY);
+#pragma push_macro("ShellExecute")
+#undef ShellExecute
+        hr = pShellDispatch->ShellExecute(bFile, vArgs, vDir, vVerb, vShow);
+#pragma pop_macro("ShellExecute")
+
+        SysFreeString(bFile);
+        VariantClear(&vArgs);
+        VariantClear(&vDir);
+        VariantClear(&vVerb);
+        VariantClear(&vShow);
+        pShellDispatch->Release();
+
+        return SUCCEEDED(hr);
+    }
+
+    void launchLepExe("""
+    if helper_anchor not in cpp:
+        raise RuntimeError(f"Expected launchLepExe anchor not found in {cpp_path}")
+    cpp = cpp.replace(helper_anchor, helper_code, 1)
+
+    launch_anchor = "        std::wstring cmdLine = quoteCommandLineArg(targetExe.wstring());"
+    launch_insert = (
+        "        if (isRunningInPackage() && launchViaDesktopExplorer(targetExe.wstring(), arguments, appDir.wstring())) {\n"
+        "            return;\n"
+        "        }\n\n"
+        "        std::wstring cmdLine = quoteCommandLineArg(targetExe.wstring());"
+    )
+    if launch_anchor not in cpp:
+        raise RuntimeError(f"Expected cmdLine anchor not found in {cpp_path}")
+    cpp = cpp.replace(launch_anchor, launch_insert, 1)
+
+    cpp_path.write_text(cpp, encoding="utf-8")
+    print(f"[patch] Patched {cpp_path.name} with Desktop Explorer package-breakaway launch", flush=True)
+
+
 def find_built_dll(upstream_dir: Path) -> Path:
     target_dir = upstream_dir / "target" / kTargetTriple
     candidates = sorted(
@@ -306,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     patch_mcpp_toml_for_arm64(upstream_dir)
+    patch_shell_ext_for_package_breakaway(upstream_dir)
 
     print(f"=== Building lep-shell-ext for {kTargetTriple} ({args.profile}) ===", flush=True)
     run_cmd(
