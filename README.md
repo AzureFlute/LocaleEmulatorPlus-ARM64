@@ -12,14 +12,21 @@
 - `LEPShellExt.msix`（`ProcessorArchitecture="arm64"` 稀疏包，已签名）
 - `LEPShellExt.cer`（配套证书）
 
+## 发布版本说明
+
+每个 Release 同时提供 **2 个补丁压缩包**（二选一覆盖即可）：
+
+| 压缩包 | 说明 |
+| --- | --- |
+| `LEPShellExt-arm64-patch-<version>.zip` | **标准版**：原生 ARM64 右键菜单 + 桌面 `explorer.exe` 脱离 MSIX 包身份启动（修复 Win11 右键转区 x86 报 `NTSTATUS = 0x8000000D`），**不修改注册表**。转区 32 位 x86 程序需按原版说明手动为 `LEPHelper_x86.exe` 和目标程序开启「禁用混合执行模式」。 |
+| `LEPShellExt-arm64-patch-<version>-autochpe.zip` | **自动禁用 CHPE 版**：包含标准版全部修复，并新增右键运行 32 位 x86 程序前自动为 `LEPHelper_x86.exe` 和目标 x86 程序写入 `HKCU` 的 `ARM64CHPEDISABLED`（仅限 `IMAGE_FILE_MACHINE_I386`，不触碰 x64/ARM64 及系统目录程序），首次运行无需手动设置。 |
+
 ## 使用方法
 
 1. 从 [julixian/LocaleEmulatorPlus Releases](https://github.com/julixian/LocaleEmulatorPlus/releases) 下载原版便携包（原生 Win32 便携版或 Fluent 便携版均可）并解压。
 2. 如果此前已经点击过启用右键菜单，请先卸载右键菜单并点击「重启资源管理器」解除占用。
-3. 从本仓库 [Releases](../../releases) 下载对应版本的 `LEPShellExt-arm64-patch-<version>.zip`，将其中 3 个文件解压覆盖到原版目录中。
+3. 从本仓库 [Releases](../../releases) 按需下载对应版本的 **标准版** 或 **自动禁用 CHPE 版** 压缩包，将其中 3 个文件解压覆盖到原版目录中。
 4. 打开 `LEP.exe` 或 `LEPWinUI.exe` →「右键菜单」，按需启用「经典右键菜单」或「Windows 11 一级右键菜单」。
-
-> 提示：在 Windows on ARM 上转区 32 位 x86 程序时，仍需遵循原版 README 说明为 `LEPHelper_x86.exe` 和目标程序开启「禁用混合执行模式」。
 
 ## 自动化机制
 

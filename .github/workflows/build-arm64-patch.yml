@@ -127,8 +127,11 @@ jobs:
             Where-Object { $_.FullName -match 'Hostx64\\x64' } |
             Select-Object -First 1 -ExpandProperty FullName
           if ($dumpbin) {
-            & $dumpbin /headers out\patch\LEPShellExt.dll | Select-String -Pattern "machine|subsystem|characteristics"
-            & $dumpbin /exports out\patch\LEPShellExt.dll
+            foreach ($variant in @("standard", "autochpe")) {
+              Write-Host "=== Inspecting $variant\LEPShellExt.dll ==="
+              & $dumpbin /headers "out\$variant\LEPShellExt.dll" | Select-String -Pattern "machine|subsystem|characteristics"
+              & $dumpbin /exports "out\$variant\LEPShellExt.dll"
+            }
           } else {
             Write-Host "dumpbin.exe not found, skipping extra inspection."
           }
@@ -148,22 +151,28 @@ jobs:
           UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
           RELEASE_TAG: ${{ needs.check-upstream.outputs.release_tag }}
         run: |
-          $zipFile = "out\LEPShellExt-arm64-patch-$env:RELEASE_TAG.zip"
+          $stdZip = "out\LEPShellExt-arm64-patch-$env:RELEASE_TAG.zip"
+          $autoZip = "out\LEPShellExt-arm64-patch-$env:RELEASE_TAG-autochpe.zip"
           $sumFile = "out\SHA256SUMS.txt"
           $notes = @"
-          适用于 **Windows on ARM (ARM64)** 设备的 [julixian/LocaleEmulatorPlus $env:UPSTREAM_TAG](https://github.com/julixian/LocaleEmulatorPlus/releases/tag/$env:UPSTREAM_TAG) 右键菜单轻量覆盖补丁（Release: ``$env:RELEASE_TAG``）。
+          适用于 **Windows on ARM (ARM64)** 设备的 [julixian/LocaleEmulatorPlus $env:UPSTREAM_TAG](https://github.com/julixian/LocaleEmulatorPlus/releases/tag/$env:UPSTREAM_TAG) 右键菜单轻量覆盖补丁。
 
-          ### 包含文件与特性
-          - ``LEPShellExt.dll``：原生 ARM64 编译的 COM ``IExplorerCommand`` 右键菜单扩展
-            - 通过桌面 ``explorer.exe``（``IShellDispatch2::ShellExecute``）脱离 MSIX 稀疏包身份拉起 ``LEP.exe``，避免 ``NTSTATUS = 0x8000000D``
-            - 右键运行 32 位 x86 目标程序前，自动检测 PE 架构（仅限 ``IMAGE_FILE_MACHINE_I386``，不触碰 x64/ARM64 及系统目录程序），免管理员无损写入 ``HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers`` 的 ``ARM64CHPEDISABLED``（覆盖 ``LEPHelper_x86.exe`` 与目标 x86 程序），首次运行即生效
-          - ``LEPShellExt.msix``：``ProcessorArchitecture="arm64"`` 的 Windows 11 稀疏包（已签名，已声明 ``desktop6:RegistryWriteVirtualization=disabled`` 确保 ``HKCU`` 写入直达真实注册表）
-          - ``LEPShellExt.cer``：对应自签名公钥证书
+          本 Release 提供 **2 个版本**（二选一，均仅包含 ``LEPShellExt.dll``、``LEPShellExt.msix``、``LEPShellExt.cer`` 3 个文件）：
+
+          ### 1. 标准版：``LEPShellExt-arm64-patch-$env:RELEASE_TAG.zip``
+          - 原生 ARM64 编译的 COM ``IExplorerCommand`` 右键菜单扩展 + ``ProcessorArchitecture="arm64"`` 已签名 Windows 11 稀疏包
+          - 通过桌面 ``explorer.exe``（``IShellDispatch2::ShellExecute``）脱离 MSIX 稀疏包身份拉起 ``LEP.exe``，修复 Win11 右键转区 x86 程序报 ``NTSTATUS = 0x8000000D``
+          - **不写入注册表**：转区 32 位 x86 程序时，按原版 README 手动为 ``LEPHelper_x86.exe`` 和目标程序开启「禁用混合执行模式」即可
+
+          ### 2. 自动禁用 CHPE 版：``LEPShellExt-arm64-patch-$env:RELEASE_TAG-autochpe.zip``
+          - 包含标准版全部特性
+          - 右键运行 32 位 x86 程序前，自动检测 PE 架构（仅限 ``IMAGE_FILE_MACHINE_I386``，不触碰 x64/ARM64 及系统目录程序），免管理员无损写入 ``HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers`` 的 ``ARM64CHPEDISABLED``（覆盖 ``LEPHelper_x86.exe`` 与目标 x86 程序），首次右键运行即生效
+          - 配套 ``LEPShellExt.msix`` 额外声明 ``desktop6:RegistryWriteVirtualization=disabled``，确保 ``HKCU`` 写入直达真实注册表
 
           ### 使用方法
           1. 从上游下载原版便携包（原生 Win32 便携版或 Fluent 便携版均可）并解压。
           2. 若之前已启用过右键菜单，请先卸载右键菜单并重启资源管理器，以解除旧 ``LEPShellExt.dll`` 占用。
-          3. 下载本 Release 中的 ``LEPShellExt-arm64-patch-$env:RELEASE_TAG.zip``，将里面的 3 个文件直接覆盖到原版解压目录。
+          3. 按需下载上述 **标准版** 或 **自动禁用 CHPE 版** 压缩包，将里面的 3 个文件直接覆盖到原版解压目录。
           4. 打开原版 ``LEP.exe`` 或 ``LEPWinUI.exe``，进入「右键菜单」页面重新点击启用（经典右键菜单 / Windows 11 一级右键菜单均支持）。
           "@
 
@@ -172,10 +181,10 @@ jobs:
 
           gh release view $env:RELEASE_TAG *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:RELEASE_TAG $zipFile $sumFile --clobber
+            gh release upload $env:RELEASE_TAG $stdZip $autoZip $sumFile --clobber
             gh release edit $env:RELEASE_TAG --title "LocaleEmulatorPlus $env:RELEASE_TAG - ARM64 ShellExt Patch" --notes-file $notesFile
           } else {
-            gh release create $env:RELEASE_TAG $zipFile $sumFile `
+            gh release create $env:RELEASE_TAG $stdZip $autoZip $sumFile `
               --title "LocaleEmulatorPlus $env:RELEASE_TAG - ARM64 ShellExt Patch" `
               --notes-file $notesFile
           }

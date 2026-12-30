@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Build a lightweight ARM64 context-menu overlay patch for julixian/LocaleEmulatorPlus.
+"""Build lightweight ARM64 context-menu overlay patches for julixian/LocaleEmulatorPlus.
 
-Outputs a zip containing only the 3 files needed to replace the x64 shell extension
-in any official LocaleEmulatorPlus portable release (Win32 or Fluent):
-  - LEPShellExt.dll   (native ARM64 COM IExplorerCommand server)
-  - LEPShellExt.msix  (ARM64 Win11 sparse package, signed)
-  - LEPShellExt.cer   (public certificate matching the MSIX signature)
+Outputs two zip archives per release, each containing the 3 files needed to replace
+the x64 shell extension in any official LocaleEmulatorPlus portable release:
+  1. LEPShellExt-arm64-patch-<tag>.zip (standard):
+       - LEPShellExt.dll   (native ARM64 COM server + Desktop Explorer breakaway)
+       - LEPShellExt.msix  (ARM64 Win11 sparse package, signed)
+       - LEPShellExt.cer   (public certificate matching the MSIX signature)
+  2. LEPShellExt-arm64-patch-<tag>-autochpe.zip (auto-CHPE):
+       - Same as standard, plus automatic HKCU ARM64CHPEDISABLED setup for 32-bit
+         x86 targets & LEPHelper_x86.exe, and RegistryWriteVirtualization=disabled.
 """
 
 from __future__ import annotations
@@ -26,6 +30,7 @@ import zipfile
 kTargetTriple = "aarch64-windows-msvc"
 kDefaultPublisher = "CN=LocaleEmulatorPlus"
 kImageFileMachineArm64 = 0xAA64
+kAutoChpeMarkerUtf16 = "ARM64CHPEDISABLED".encode("utf-16-le")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -40,12 +45,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         type=Path,
         required=True,
-        help="Output directory for staged patch files and zip archive",
+        help="Output directory for staged patch files and zip archives",
     )
     parser.add_argument(
         "--tag",
         required=True,
-        help="Upstream release tag (e.g. v3.0.3)",
+        help="Release tag used in output zip filenames (e.g. v3.0.3)",
     )
     parser.add_argument(
         "--profile",
@@ -99,13 +104,23 @@ def read_pe_machine(pe_path: Path) -> int:
     return struct.unpack_from("<H", data, pe_offset + 4)[0]
 
 
-def verify_arm64_dll(dll_path: Path) -> None:
+def verify_arm64_dll(dll_path: Path, expect_auto_chpe: bool) -> None:
     machine = read_pe_machine(dll_path)
-    print(f"[verify] {dll_path.name} PE machine = 0x{machine:04X}", flush=True)
+    has_marker = kAutoChpeMarkerUtf16 in dll_path.read_bytes()
+    print(
+        f"[verify] {dll_path.parent.name}/{dll_path.name} "
+        f"PE machine = 0x{machine:04X}, auto_chpe = {has_marker}",
+        flush=True,
+    )
     if machine != kImageFileMachineArm64:
         raise RuntimeError(
             f"Expected ARM64 PE (0x{kImageFileMachineArm64:04X}), "
             f"but got 0x{machine:04X} for {dll_path}"
+        )
+    if has_marker != expect_auto_chpe:
+        raise RuntimeError(
+            f"Expected auto_chpe={expect_auto_chpe} for {dll_path}, "
+            f"but ARM64CHPEDISABLED marker present={has_marker}"
         )
 
 
@@ -579,8 +594,12 @@ def prepare_signing_cert(
     return pfx_path, cer_path, password
 
 
-def patch_sparse_manifest_for_arm64(manifest_text: str, manifest_src: Path) -> str:
-    """Rewrite sparse AppxManifest to ARM64 and disable HKCU write virtualization."""
+def patch_sparse_manifest_for_arm64(
+    manifest_text: str,
+    manifest_src: Path,
+    disable_reg_virtualization: bool,
+) -> str:
+    """Rewrite sparse AppxManifest to ARM64 and optionally disable HKCU write virtualization."""
     arm64_manifest, replaced = re.subn(
         r'ProcessorArchitecture\s*=\s*"x64"',
         'ProcessorArchitecture="arm64"',
@@ -591,6 +610,9 @@ def patch_sparse_manifest_for_arm64(manifest_text: str, manifest_src: Path) -> s
         raise RuntimeError(
             f'Failed to rewrite ProcessorArchitecture="x64" -> "arm64" in {manifest_src}'
         )
+
+    if not disable_reg_virtualization:
+        return arm64_manifest
 
     if "xmlns:desktop6=" not in arm64_manifest:
         ns_anchor = 'xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"'
@@ -634,8 +656,9 @@ def build_arm64_sparse_package(
     upstream_dir: Path,
     work_dir: Path,
     patch_dir: Path,
-    pfx_base64: str,
-    pfx_password: str,
+    variant: str,
+    disable_reg_virtualization: bool,
+    cert_bundle: tuple[Path, Path, str],
 ) -> None:
     makepri = find_sdk_tool("makepri.exe")
     makeappx = find_sdk_tool("makeappx.exe")
@@ -643,11 +666,13 @@ def build_arm64_sparse_package(
 
     manifest_src = upstream_dir / "packaging" / "AppxManifest.sparse.xml"
     manifest_text = manifest_src.read_text(encoding="utf-8")
-    arm64_manifest = patch_sparse_manifest_for_arm64(manifest_text, manifest_src)
+    arm64_manifest = patch_sparse_manifest_for_arm64(
+        manifest_text,
+        manifest_src,
+        disable_reg_virtualization=disable_reg_virtualization,
+    )
 
-    publisher = extract_manifest_publisher(arm64_manifest)
-
-    stage_dir = work_dir / "sparse-stage"
+    stage_dir = work_dir / f"sparse-stage-{variant}"
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     (stage_dir / "Assets").mkdir(parents=True, exist_ok=True)
@@ -657,7 +682,7 @@ def build_arm64_sparse_package(
     for png in assets_dir.glob("*.png"):
         shutil.copy2(png, stage_dir / "Assets" / png.name)
 
-    pri_config = work_dir / "sparse-priconfig.xml"
+    pri_config = work_dir / f"sparse-priconfig-{variant}.xml"
     msix_out = patch_dir / "LEPShellExt.msix"
     cer_out = patch_dir / "LEPShellExt.cer"
 
@@ -680,9 +705,7 @@ def build_arm64_sparse_package(
     )
     run_cmd([str(makeappx), "pack", "/d", str(stage_dir), "/p", str(msix_out), "/nv", "/o"], work_dir)
 
-    pfx_path, cer_src, password = prepare_signing_cert(
-        work_dir / "signing", publisher, pfx_base64, pfx_password
-    )
+    pfx_path, cer_src, password = cert_bundle
     sign_cmd = [str(signtool), "sign", "/fd", "SHA256", "/f", str(pfx_path)]
     if password:
         sign_cmd += ["/p", password]
@@ -690,14 +713,30 @@ def build_arm64_sparse_package(
     run_cmd(sign_cmd, work_dir)
     shutil.copy2(cer_src, cer_out)
 
-    # Verify the generated MSIX contains ProcessorArchitecture="arm64" and disabled registry virtualization
+    # Verify the generated MSIX matches expected architecture and virtualization setting
     with zipfile.ZipFile(msix_out, "r") as zf:
         packed_manifest = zf.read("AppxManifest.xml").decode("utf-8")
         if 'ProcessorArchitecture="arm64"' not in packed_manifest:
-            raise RuntimeError("Packed MSIX AppxManifest.xml does not contain arm64 architecture")
-        if "<desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>" not in packed_manifest:
-            raise RuntimeError("Packed MSIX AppxManifest.xml does not disable RegistryWriteVirtualization")
-    print(f"[verify] {msix_out.name} verified as arm64 sparse package (RegistryWriteVirtualization=disabled)", flush=True)
+            raise RuntimeError(
+                f"Packed MSIX ({variant}) AppxManifest.xml does not contain arm64 architecture"
+            )
+        has_reg_virt = (
+            "<desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>"
+            in packed_manifest
+        )
+        if disable_reg_virtualization and not has_reg_virt:
+            raise RuntimeError(
+                f"Packed MSIX ({variant}) AppxManifest.xml does not disable RegistryWriteVirtualization"
+            )
+        if not disable_reg_virtualization and "RegistryWriteVirtualization" in packed_manifest:
+            raise RuntimeError(
+                f"Packed MSIX ({variant}) AppxManifest.xml unexpectedly contains RegistryWriteVirtualization"
+            )
+    print(
+        f"[verify] {variant}/{msix_out.name} verified as arm64 sparse package "
+        f"(disable_reg_virtualization={disable_reg_virtualization})",
+        flush=True,
+    )
 
 
 def sha256_file(path: Path) -> str:
@@ -708,9 +747,24 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def pack_patch_zip(patch_dir: Path, out_dir: Path, tag: str) -> tuple[Path, Path]:
-    safe_tag = tag.strip()
-    zip_path = out_dir / f"LEPShellExt-arm64-patch-{safe_tag}.zip"
+def run_mcpp_build(upstream_dir: Path, profile: str) -> None:
+    run_cmd(
+        [
+            "mcpp",
+            "build",
+            "-p",
+            "lep-shell-ext",
+            "--target",
+            kTargetTriple,
+            "--profile",
+            profile,
+            "--static",
+        ],
+        upstream_dir,
+    )
+
+
+def pack_patch_zip(patch_dir: Path, zip_path: Path) -> Path:
     files = ["LEPShellExt.dll", "LEPShellExt.msix", "LEPShellExt.cer"]
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for name in files:
@@ -718,14 +772,21 @@ def pack_patch_zip(patch_dir: Path, out_dir: Path, tag: str) -> tuple[Path, Path
             if not src.is_file():
                 raise FileNotFoundError(f"Missing patch file: {src}")
             zf.write(src, name)
+    return zip_path
 
+
+def write_checksums(out_dir: Path, variants: list[tuple[str, Path, Path]]) -> Path:
+    files = ["LEPShellExt.dll", "LEPShellExt.msix", "LEPShellExt.cer"]
     checksums_path = out_dir / "SHA256SUMS.txt"
-    lines = [f"{sha256_file(zip_path)}  {zip_path.name}"]
-    for name in files:
-        p = patch_dir / name
-        lines.append(f"{sha256_file(p)}  {name}")
+    lines: list[str] = []
+    for _variant, _patch_dir, zip_path in variants:
+        lines.append(f"{sha256_file(zip_path)}  {zip_path.name}")
+    for variant, patch_dir, _zip_path in variants:
+        for name in files:
+            p = patch_dir / name
+            lines.append(f"{sha256_file(p)}  {variant}/{name}")
     checksums_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return zip_path, checksums_path
+    return checksums_path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -737,50 +798,76 @@ def main(argv: list[str] | None = None) -> int:
     upstream_dir = args.upstream_dir.resolve()
     out_dir = args.out_dir.resolve()
     work_dir = out_dir / "_work"
-    patch_dir = out_dir / "patch"
+    standard_dir = out_dir / "standard"
+    autochpe_dir = out_dir / "autochpe"
+    safe_tag = args.tag.strip()
 
     if out_dir.exists():
         shutil.rmtree(out_dir)
-    patch_dir.mkdir(parents=True, exist_ok=True)
+    standard_dir.mkdir(parents=True, exist_ok=True)
+    autochpe_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    patch_mcpp_toml_for_arm64(upstream_dir)
-    patch_shell_ext_for_package_breakaway(upstream_dir)
-    patch_shell_ext_for_arm64_x86_compat(upstream_dir)
-
-    print(f"=== Building lep-shell-ext for {kTargetTriple} ({args.profile}) ===", flush=True)
-    run_cmd(
-        [
-            "mcpp",
-            "build",
-            "-p",
-            "lep-shell-ext",
-            "--target",
-            kTargetTriple,
-            "--profile",
-            args.profile,
-            "--static",
-        ],
-        upstream_dir,
+    manifest_src = upstream_dir / "packaging" / "AppxManifest.sparse.xml"
+    publisher = extract_manifest_publisher(manifest_src.read_text(encoding="utf-8"))
+    cert_bundle = prepare_signing_cert(
+        work_dir / "signing", publisher, args.pfx_base64, args.pfx_password
     )
 
-    built_dll = find_built_dll(upstream_dir)
-    dst_dll = patch_dir / "LEPShellExt.dll"
-    shutil.copy2(built_dll, dst_dll)
-    verify_arm64_dll(dst_dll)
+    # Variant 1: Standard (ARM64 native ShellExt + Desktop Explorer breakaway, no auto-CHPE)
+    print(f"=== [1/2] Building standard lep-shell-ext for {kTargetTriple} ({args.profile}) ===", flush=True)
+    patch_mcpp_toml_for_arm64(upstream_dir)
+    patch_shell_ext_for_package_breakaway(upstream_dir)
+    run_mcpp_build(upstream_dir, args.profile)
+
+    standard_dll = standard_dir / "LEPShellExt.dll"
+    shutil.copy2(find_built_dll(upstream_dir), standard_dll)
+    verify_arm64_dll(standard_dll, expect_auto_chpe=False)
 
     build_arm64_sparse_package(
         upstream_dir=upstream_dir,
         work_dir=work_dir,
-        patch_dir=patch_dir,
-        pfx_base64=args.pfx_base64,
-        pfx_password=args.pfx_password,
+        patch_dir=standard_dir,
+        variant="standard",
+        disable_reg_virtualization=False,
+        cert_bundle=cert_bundle,
+    )
+    standard_zip = pack_patch_zip(
+        standard_dir, out_dir / f"LEPShellExt-arm64-patch-{safe_tag}.zip"
     )
 
-    zip_path, checksums_path = pack_patch_zip(patch_dir, out_dir, args.tag)
-    print(f"\n=== Patch build succeeded ===", flush=True)
-    print(f"  Archive:   {zip_path} ({zip_path.stat().st_size} bytes)", flush=True)
-    print(f"  Checksums: {checksums_path}", flush=True)
+    # Variant 2: Auto-CHPE (Standard + automatic HKCU ARM64CHPEDISABLED for x86 targets)
+    print(f"\n=== [2/2] Building auto-CHPE lep-shell-ext for {kTargetTriple} ({args.profile}) ===", flush=True)
+    patch_shell_ext_for_arm64_x86_compat(upstream_dir)
+    run_mcpp_build(upstream_dir, args.profile)
+
+    autochpe_dll = autochpe_dir / "LEPShellExt.dll"
+    shutil.copy2(find_built_dll(upstream_dir), autochpe_dll)
+    verify_arm64_dll(autochpe_dll, expect_auto_chpe=True)
+
+    build_arm64_sparse_package(
+        upstream_dir=upstream_dir,
+        work_dir=work_dir,
+        patch_dir=autochpe_dir,
+        variant="autochpe",
+        disable_reg_virtualization=True,
+        cert_bundle=cert_bundle,
+    )
+    autochpe_zip = pack_patch_zip(
+        autochpe_dir, out_dir / f"LEPShellExt-arm64-patch-{safe_tag}-autochpe.zip"
+    )
+
+    checksums_path = write_checksums(
+        out_dir,
+        [
+            ("standard", standard_dir, standard_zip),
+            ("autochpe", autochpe_dir, autochpe_zip),
+        ],
+    )
+    print("\n=== Patch build succeeded ===", flush=True)
+    print(f"  Standard archive:  {standard_zip} ({standard_zip.stat().st_size} bytes)", flush=True)
+    print(f"  Auto-CHPE archive: {autochpe_zip} ({autochpe_zip.stat().st_size} bytes)", flush=True)
+    print(f"  Checksums:         {checksums_path}", flush=True)
     print(checksums_path.read_text(encoding="utf-8"), flush=True)
     return 0
 
