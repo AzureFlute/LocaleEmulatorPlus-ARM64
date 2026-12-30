@@ -1,0 +1,163 @@
+name: Build ARM64 ShellExt Patch
+
+on:
+  schedule:
+    # 每天 UTC 04:00 (北京时间 12:00) 自动检查上游新版本
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: '上游版本 tag（如 v3.0.3；留空则自动获取最新 Release）'
+        required: false
+        default: ''
+      force_rebuild:
+        description: '即使本仓库已存在同 tag Release 也强制重新构建并更新'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-arm64-patch
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve upstream release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(gh api repos/julixian/LocaleEmulatorPlus/releases/latest --jq .tag_name)"
+          fi
+          echo "Upstream tag: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if [ "$FORCE_REBUILD" = "true" ]; then
+            echo "Force rebuild enabled."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG already exists in ${{ github.repository }}, skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $TAG not found in ${{ github.repository }}, will build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-release:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream julixian/LocaleEmulatorPlus (${{ needs.check-upstream.outputs.tag }})
+        uses: actions/checkout@v4
+        with:
+          repository: julixian/LocaleEmulatorPlus
+          ref: ${{ needs.check-upstream.outputs.tag }}
+          path: upstream
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup mcpp
+        uses: mcpp-community/setup-mcpp@main
+        with:
+          version: latest
+          cache: 'true'
+
+      - name: Check MSVC ARM64 toolchain and mcpp target availability
+        shell: pwsh
+        run: |
+          mcpp --version
+          Push-Location upstream
+          mcpp why target --target aarch64-windows-msvc || true
+          Pop-Location
+
+      - name: Build ARM64 LEPShellExt patch
+        shell: pwsh
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          python scripts/build_arm64_patch.py `
+            --upstream-dir upstream `
+            --out-dir out `
+            --tag "${{ needs.check-upstream.outputs.tag }}" `
+            --profile release
+
+      - name: Inspect PE headers and COM exports
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$installPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse |
+            Where-Object { $_.FullName -match 'Hostx64\\x64' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if ($dumpbin) {
+            & $dumpbin /headers out\patch\LEPShellExt.dll | Select-String -Pattern "machine|subsystem|characteristics"
+            & $dumpbin /exports out\patch\LEPShellExt.dll
+          } else {
+            Write-Host "dumpbin.exe not found, skipping extra inspection."
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LEPShellExt-arm64-patch-${{ needs.check-upstream.outputs.tag }}
+          path: |
+            out/LEPShellExt-arm64-patch-*.zip
+            out/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-upstream.outputs.tag }}
+        run: |
+          $zipFile = "out\LEPShellExt-arm64-patch-$env:TAG.zip"
+          $sumFile = "out\SHA256SUMS.txt"
+          $notes = @"
+          适用于 **Windows on ARM (ARM64)** 设备的 [julixian/LocaleEmulatorPlus $env:TAG](https://github.com/julixian/LocaleEmulatorPlus/releases/tag/$env:TAG) 右键菜单轻量覆盖补丁。
+
+          ### 包含文件
+          - ``LEPShellExt.dll``：原生 ARM64 编译的 COM ``IExplorerCommand`` 右键菜单扩展
+          - ``LEPShellExt.msix``：``ProcessorArchitecture="arm64"`` 的 Windows 11 稀疏包（已签名）
+          - ``LEPShellExt.cer``：对应自签名公钥证书
+
+          ### 使用方法
+          1. 从上游下载原版便携包（原生 Win32 便携版或 Fluent 便携版均可）并解压。
+          2. 若之前已启用过右键菜单，请先卸载右键菜单并重启资源管理器，以解除旧 ``LEPShellExt.dll`` 占用。
+          3. 下载本 Release 中的 ``LEPShellExt-arm64-patch-$env:TAG.zip``，将里面的 3 个文件直接覆盖到原版解压目录。
+          4. 打开原版 ``LEP.exe`` 或 ``LEPWinUI.exe``，进入「右键菜单」页面重新点击启用（经典右键菜单 / Windows 11 一级右键菜单均支持）。
+          "@
+
+          $notesFile = "out\RELEASE_NOTES.md"
+          Set-Content -Path $notesFile -Value $notes -Encoding UTF8
+
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG $zipFile $sumFile --clobber
+            gh release edit $env:TAG --title "LocaleEmulatorPlus $env:TAG - ARM64 ShellExt Patch" --notes-file $notesFile
+          } else {
+            gh release create $env:TAG $zipFile $sumFile `
+              --title "LocaleEmulatorPlus $env:TAG - ARM64 ShellExt Patch" `
+              --notes-file $notesFile
+          }
