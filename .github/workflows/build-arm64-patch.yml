@@ -22,6 +22,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: build-arm64-patch
@@ -150,12 +151,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
           RELEASE_TAG: ${{ needs.check-upstream.outputs.release_tag }}
+          PATCH_REPO: ${{ github.repository }}
+          PATCH_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           $stdZip = "out\LEPShellExt-arm64-patch-$env:RELEASE_TAG.zip"
           $autoZip = "out\LEPShellExt-arm64-patch-$env:RELEASE_TAG-autochpe.zip"
           $sumFile = "out\SHA256SUMS.txt"
+          $shortSha = $env:PATCH_SHA.Substring(0, 7)
           $notes = @"
-          适用于 **Windows on ARM (ARM64)** 设备的 [julixian/LocaleEmulatorPlus $env:UPSTREAM_TAG](https://github.com/julixian/LocaleEmulatorPlus/releases/tag/$env:UPSTREAM_TAG) 右键菜单轻量覆盖补丁。
+          适用于 **Windows on ARM (ARM64)** 设备的 [julixian/LocaleEmulatorPlus $env:UPSTREAM_TAG](https://github.com/julixian/LocaleEmulatorPlus/releases/tag/$env:UPSTREAM_TAG) **非官方**右键菜单轻量覆盖补丁。
 
           本 Release 提供 **2 个版本**（二选一，均仅包含 ``LEPShellExt.dll``、``LEPShellExt.msix``、``LEPShellExt.cer`` 3 个文件）：
 
@@ -168,12 +173,20 @@ jobs:
           - 包含标准版全部特性
           - 右键运行 32 位 x86 程序前，自动检测 PE 架构（仅限 ``IMAGE_FILE_MACHINE_I386``，不触碰 x64/ARM64 及系统目录程序），免管理员无损写入 ``HKCU\Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers`` 的 ``ARM64CHPEDISABLED``（覆盖 ``LEPHelper_x86.exe`` 与目标 x86 程序），首次右键运行即生效
           - 配套 ``LEPShellExt.msix`` 额外声明 ``desktop6:RegistryWriteVirtualization=disabled``，确保 ``HKCU`` 写入直达真实注册表
+          - 如需撤回自动写入的兼容性标记，可在程序「属性 → 兼容性 → 更改仿真设置」取消勾选或删除对应 ``HKCU\...\AppCompatFlags\Layers`` 项
 
           ### 使用方法
           1. 从上游下载原版便携包（原生 Win32 便携版或 Fluent 便携版均可）并解压。
           2. 若之前已启用过右键菜单，请先卸载右键菜单并重启资源管理器，以解除旧 ``LEPShellExt.dll`` 占用。
           3. 按需下载上述 **标准版** 或 **自动禁用 CHPE 版** 压缩包，将里面的 3 个文件直接覆盖到原版解压目录。
           4. 打开原版 ``LEP.exe`` 或 ``LEPWinUI.exe``，进入「右键菜单」页面重新点击启用（经典右键菜单 / Windows 11 一级右键菜单均支持）。
+
+          ---
+
+          ### 开源协议与免责声明
+          - **非官方修改构建**：本补丁为第三方社区构建，与上游作者 ``julixian`` 无关；使用本补丁产生的问题请到 [$env:PATCH_REPO/issues](https://github.com/$env:PATCH_REPO/issues) 反馈，请勿向上游主仓提交。
+          - **源码与协议（GPL-3.0）**：基于上游 [LocaleEmulatorPlus@$env:UPSTREAM_TAG](https://github.com/julixian/LocaleEmulatorPlus/tree/$env:UPSTREAM_TAG) 与本仓库补丁 [``$shortSha``](https://github.com/$env:PATCH_REPO/tree/$env:PATCH_SHA) 在 [GitHub Actions 构建日志]($env:RUN_URL) 中公开自动编译生成，遵循 [GNU GPL v3](https://github.com/$env:PATCH_REPO/blob/$env:PATCH_SHA/LICENSE)。
+          - **免责声明**：本补丁按“现状（AS IS）”提供，不提供任何明示或暗示担保；安装 Win11 稀疏包需信任配套自签名证书 ``LEPShellExt.cer``，请按需核验 ``SHA256SUMS.txt`` 与构建日志后自行评估风险使用。
           "@
 
           $notesFile = "out\RELEASE_NOTES.md"
@@ -188,3 +201,33 @@ jobs:
               --title "LocaleEmulatorPlus $env:RELEASE_TAG - ARM64 ShellExt Patch" `
               --notes-file $notesFile
           }
+
+      - name: Open failure alert issue (deduplicated)
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.check-upstream.outputs.upstream_tag }}
+          RELEASE_TAG: ${{ needs.check-upstream.outputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          $title = "[CI] ARM64 patch build failed for $env:UPSTREAM_TAG"
+          $existing = gh issue list --state open --limit 100 --json title | ConvertFrom-Json |
+            Where-Object { $_.title -eq $title }
+          if ($existing) {
+            Write-Host "Open alert issue already exists for $env:UPSTREAM_TAG, skipping duplicate."
+            exit 0
+          }
+          $body = @"
+          自动构建 **LocaleEmulatorPlus $env:UPSTREAM_TAG**（目标 Release: ``$env:RELEASE_TAG``）的 ARM64 补丁失败。
+
+          - 触发方式：``$env:EVENT_NAME``
+          - 运行日志：$env:RUN_URL
+          - 上游版本：https://github.com/julixian/LocaleEmulatorPlus/releases/tag/$env:UPSTREAM_TAG
+
+          常见原因：上游重构了 ``LEPShellExt/ExplorerCommand.cpp``、``LEPShellExt/mcpp.toml`` 或 ``packaging/AppxManifest.sparse.xml`` 导致补丁无法干净应用，请检查日志并更新 ``patches/`` 后重试。
+          "@
+          $bodyFile = "failure-issue.md"
+          Set-Content -Path $bodyFile -Value $body -Encoding UTF8
+          gh issue create --title $title --body-file $bodyFile

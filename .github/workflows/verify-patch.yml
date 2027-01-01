@@ -1,0 +1,111 @@
+name: Verify ARM64 Patch Build
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'patches/**'
+      - 'scripts/**'
+      - '.github/workflows/build-arm64-patch.yml'
+      - '.github/workflows/verify-patch.yml'
+  pull_request:
+    paths:
+      - 'patches/**'
+      - 'scripts/**'
+      - '.github/workflows/build-arm64-patch.yml'
+      - '.github/workflows/verify-patch.yml'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: '上游版本 tag（留空则使用最新 Release）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-arm64-patch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resolve-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_tag: ${{ steps.resolve.outputs.upstream_tag }}
+    steps:
+      - name: Resolve upstream tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_UPSTREAM_TAG" ]; then
+            UPSTREAM_TAG="$INPUT_UPSTREAM_TAG"
+          else
+            UPSTREAM_TAG="$(gh api repos/julixian/LocaleEmulatorPlus/releases/latest --jq .tag_name)"
+          fi
+          echo "Upstream tag: $UPSTREAM_TAG"
+          echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+
+  verify-build:
+    needs: resolve-upstream
+    runs-on: windows-latest
+    steps:
+      - name: Checkout patch repo
+        uses: actions/checkout@v4
+
+      - name: Checkout upstream julixian/LocaleEmulatorPlus (${{ needs.resolve-upstream.outputs.upstream_tag }})
+        uses: actions/checkout@v4
+        with:
+          repository: julixian/LocaleEmulatorPlus
+          ref: ${{ needs.resolve-upstream.outputs.upstream_tag }}
+          path: upstream
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup mcpp
+        uses: mcpp-community/setup-mcpp@main
+        with:
+          version: latest
+          cache: 'true'
+
+      - name: Dry-run build ARM64 patches (no Release published)
+        shell: pwsh
+        run: |
+          python scripts/build_arm64_patch.py `
+            --upstream-dir upstream `
+            --out-dir out `
+            --tag "${{ needs.resolve-upstream.outputs.upstream_tag }}" `
+            --profile release
+
+      - name: Inspect PE headers and COM exports
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$installPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse |
+            Where-Object { $_.FullName -match 'Hostx64\\x64' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if ($dumpbin) {
+            foreach ($variant in @("standard", "autochpe")) {
+              Write-Host "=== Inspecting $variant\LEPShellExt.dll ==="
+              & $dumpbin /headers "out\$variant\LEPShellExt.dll" | Select-String -Pattern "machine|subsystem|characteristics"
+              & $dumpbin /exports "out\$variant\LEPShellExt.dll"
+            }
+          } else {
+            Write-Host "dumpbin.exe not found, skipping extra inspection."
+          }
+
+      - name: Upload verification artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-arm64-patch-${{ needs.resolve-upstream.outputs.upstream_tag }}
+          retention-days: 7
+          path: |
+            out/LEPShellExt-arm64-patch-*.zip
+            out/SHA256SUMS.txt

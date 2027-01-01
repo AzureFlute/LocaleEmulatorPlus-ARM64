@@ -1,0 +1,46 @@
+diff --git a/LEPShellExt/ExplorerCommand.cpp b/LEPShellExt/ExplorerCommand.cpp
+index e0b3b6e..b3867bf 100644
+--- a/LEPShellExt/ExplorerCommand.cpp
++++ b/LEPShellExt/ExplorerCommand.cpp
+@@ -5,6 +5,7 @@ module;
+ #include <ShObjIdl_core.h>
+ #include <Shlwapi.h>
+ #include <shellapi.h>
++#include "Arm64CompatIncludes.hpp"
+ 
+ module LEPShellExt.ExplorerCommand;
+ 
+@@ -12,6 +13,8 @@ import LEPCommon;
+ 
+ NAMESPACE_BEGIN(lep::shellext)
+ 
++#include "Arm64Compat.inl"
++
+ namespace
+ {
+     HMODULE g_hModule = nullptr;
+@@ -71,6 +74,11 @@ namespace
+                 targetExe = winUiExe;
+             }
+         }
++        if (arm64_compat::isRunningInPackage() &&
++            arm64_compat::launchViaDesktopExplorer(targetExe.wstring(), arguments, appDir.wstring())) {
++            return;
++        }
++
+         std::wstring cmdLine = quoteCommandLineArg(targetExe.wstring());
+         if (!arguments.empty()) {
+             cmdLine += L" " + arguments;
+@@ -212,6 +220,12 @@ namespace
+             const auto selected = extractSingleFilePath(psiItemArray);
+             const fs::path target = selected ? *selected : m_spec.fallbackTarget;
+ 
++            if (!target.empty() &&
++                (m_spec.action == SubAction::RunWithGlobalProfile ||
++                 m_spec.action == SubAction::RunWithAppProfile)) {
++                arm64_compat::prepareArm64X86CompatIfNeeded(m_appDir, target);
++            }
++
+             switch (m_spec.action)
+             {
+             case SubAction::RunWithGlobalProfile:

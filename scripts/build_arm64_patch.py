@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build lightweight ARM64 context-menu overlay patches for julixian/LocaleEmulatorPlus.
 
-Outputs two zip archives per release, each containing the 3 files needed to replace
-the x64 shell extension in any official LocaleEmulatorPlus portable release:
+Applies minimal git patches + standalone C++ compatibility headers from patches/,
+rewrites packaging/AppxManifest.sparse.xml via XML DOM, and outputs two zip archives
+per release:
   1. LEPShellExt-arm64-patch-<tag>.zip (standard):
        - LEPShellExt.dll   (native ARM64 COM server + Desktop Explorer breakaway)
        - LEPShellExt.msix  (ARM64 Win11 sparse package, signed)
@@ -17,6 +18,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import os
 from pathlib import Path
 import re
@@ -24,13 +26,22 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
+import tomllib
+import xml.etree.ElementTree as ET
 import zipfile
 
 
+kRepoRoot = Path(__file__).resolve().parent.parent
+kPatchesDir = kRepoRoot / "patches"
 kTargetTriple = "aarch64-windows-msvc"
 kDefaultPublisher = "CN=LocaleEmulatorPlus"
 kImageFileMachineArm64 = 0xAA64
 kAutoChpeMarkerUtf16 = "ARM64CHPEDISABLED".encode("utf-16-le")
+
+kAppxNs = "http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+kUap10Ns = "http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+kDesktop6Ns = "http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -125,406 +136,101 @@ def verify_arm64_dll(dll_path: Path, expect_auto_chpe: bool) -> None:
 
 
 def patch_mcpp_toml_for_arm64(upstream_dir: Path) -> None:
-    """Ensure mcpp.toml does not pin an unavailable MSVC sysroot for ARM64."""
-    toml_path = upstream_dir / "mcpp.toml"
-    text = toml_path.read_text(encoding="utf-8")
-    if f"[workspace.target.{kTargetTriple}]" not in text:
-        print(f"[patch] Leaving {kTargetTriple} target to auto-detect host MSVC ARM64 sysroot", flush=True)
+    """Log ARM64 sysroot auto-detection and link oleaut32 in LEPShellExt/mcpp.toml."""
+    root_toml = upstream_dir / "mcpp.toml"
+    if f"[workspace.target.{kTargetTriple}]" not in root_toml.read_text(encoding="utf-8"):
+        print(
+            f"[patch] Leaving {kTargetTriple} target to auto-detect host MSVC ARM64 sysroot",
+            flush=True,
+        )
 
-
-def patch_shell_ext_for_package_breakaway(upstream_dir: Path) -> None:
-    """Patch LEPShellExt to launch LEP.exe via unpackaged Desktop Explorer.
-
-    When invoked from the Win11 sparse-package context menu (dllhost.exe),
-    CreateProcessW on LEP.exe / LEPHelper_x86.exe inside ExternalLocation causes
-    them to inherit the MSIX sparse package identity. On Windows on ARM, Windows
-    ignores Win32 AppCompatFlags\\Layers emulation settings (such as "Disable
-    hybrid execution mode" / CHPE) for packaged processes, causing
-    LEPHelper_x86.exe and the unpackaged target x86 process to load different
-    ntdll.dll images (SyChpe32 vs SysWOW64) and fail with STATUS_PARTIAL_COPY
-    (0x8000000D). Delegating launch to unpackaged explorer.exe via
-    IShellDispatch2::ShellExecute ensures LEP.exe runs completely unpackaged.
-    """
     shell_toml_path = upstream_dir / "LEPShellExt" / "mcpp.toml"
     shell_toml = shell_toml_path.read_text(encoding="utf-8")
-    if '"-loleaut32"' not in shell_toml:
-        anchor = '  "-lole32",'
-        if anchor not in shell_toml:
-            raise RuntimeError(f"Expected ldflags anchor not found in {shell_toml_path}")
-        shell_toml = shell_toml.replace(anchor, f'{anchor}\n  "-loleaut32",', 1)
-        shell_toml_path.write_text(shell_toml, encoding="utf-8")
-        print(f"[patch] Linked oleaut32 in {shell_toml_path.name}", flush=True)
-
-    cpp_path = upstream_dir / "LEPShellExt" / "ExplorerCommand.cpp"
-    cpp = cpp_path.read_text(encoding="utf-8")
-    if "launchViaDesktopExplorer" in cpp:
-        print(f"[patch] {cpp_path.name} already contains package-breakaway patch", flush=True)
+    parsed = tomllib.loads(shell_toml)
+    ldflags = parsed.get("target", {}).get("windows", {}).get("build", {}).get("ldflags", [])
+    if "-loleaut32" in ldflags:
+        print(f"[patch] {shell_toml_path.name} already links oleaut32", flush=True)
         return
 
-    include_anchor = "#include <shellapi.h>"
-    include_insert = (
-        "#include <shellapi.h>\n"
-        '#pragma push_macro("ShellExecute")\n'
-        "#undef ShellExecute\n"
-        "#include <ShlObj.h>\n"
-        "#include <ExDisp.h>\n"
-        "#include <ShlDisp.h>\n"
-        "#include <OleAuto.h>\n"
-        '#pragma pop_macro("ShellExecute")'
+    match = re.search(
+        r"(?ms)(\[target\.windows\.build\][^\[]*?ldflags\s*=\s*\[)(.*?)(\])",
+        shell_toml,
     )
-    if include_anchor not in cpp:
-        raise RuntimeError(f"Expected include anchor not found in {cpp_path}")
-    cpp = cpp.replace(include_anchor, include_insert, 1)
+    if not match:
+        raise RuntimeError(f"Could not find [target.windows.build] ldflags in {shell_toml_path}")
 
-    helper_anchor = "    void launchLepExe("
-    helper_code = """    bool isRunningInPackage()
-    {
-        using GetCurrentPackageFamilyNameFn = LONG(WINAPI*)(UINT32*, PWSTR);
-        const HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
-        if (!hKernel32) {
-            return false;
-        }
-        const auto fn = reinterpret_cast<GetCurrentPackageFamilyNameFn>(
-            GetProcAddress(hKernel32, "GetCurrentPackageFamilyName"));
-        if (!fn) {
-            return false;
-        }
-        UINT32 length = 0;
-        const LONG rc = fn(&length, nullptr);
-        return rc == ERROR_INSUFFICIENT_BUFFER && length > 1;
-    }
-
-    bool launchViaDesktopExplorer(
-        const std::wstring& exePath,
-        const std::wstring& arguments,
-        const std::wstring& workDir)
-    {
-        IShellWindows* pShellWindows = nullptr;
-        HRESULT hr = CoCreateInstance(
-            CLSID_ShellWindows,
-            nullptr,
-            CLSCTX_LOCAL_SERVER,
-            IID_PPV_ARGS(&pShellWindows));
-        if (FAILED(hr) || !pShellWindows) {
-            return false;
-        }
-
-        VARIANT vEmpty{};
-        VariantInit(&vEmpty);
-        VARIANT vLoc{};
-        VariantInit(&vLoc);
-        vLoc.vt = VT_I4;
-        vLoc.lVal = CSIDL_DESKTOP;
-
-        long hwnd = 0;
-        IDispatch* pDisp = nullptr;
-        hr = pShellWindows->FindWindowSW(
-            &vLoc,
-            &vEmpty,
-            SWC_DESKTOP,
-            &hwnd,
-            SWFO_NEEDDISPATCH,
-            &pDisp);
-        pShellWindows->Release();
-        if (FAILED(hr) || !pDisp) {
-            return false;
-        }
-
-        IServiceProvider* pServiceProvider = nullptr;
-        hr = pDisp->QueryInterface(IID_PPV_ARGS(&pServiceProvider));
-        pDisp->Release();
-        if (FAILED(hr) || !pServiceProvider) {
-            return false;
-        }
-
-        IShellBrowser* pShellBrowser = nullptr;
-        hr = pServiceProvider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&pShellBrowser));
-        pServiceProvider->Release();
-        if (FAILED(hr) || !pShellBrowser) {
-            return false;
-        }
-
-        IShellView* pShellView = nullptr;
-        hr = pShellBrowser->QueryActiveShellView(&pShellView);
-        pShellBrowser->Release();
-        if (FAILED(hr) || !pShellView) {
-            return false;
-        }
-
-        IDispatch* pBgDisp = nullptr;
-        hr = pShellView->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(&pBgDisp));
-        pShellView->Release();
-        if (FAILED(hr) || !pBgDisp) {
-            return false;
-        }
-
-        IShellFolderViewDual* pFolderView = nullptr;
-        hr = pBgDisp->QueryInterface(IID_PPV_ARGS(&pFolderView));
-        pBgDisp->Release();
-        if (FAILED(hr) || !pFolderView) {
-            return false;
-        }
-
-        IDispatch* pAppDisp = nullptr;
-        hr = pFolderView->get_Application(&pAppDisp);
-        pFolderView->Release();
-        if (FAILED(hr) || !pAppDisp) {
-            return false;
-        }
-
-        IShellDispatch2* pShellDispatch = nullptr;
-        hr = pAppDisp->QueryInterface(IID_PPV_ARGS(&pShellDispatch));
-        pAppDisp->Release();
-        if (FAILED(hr) || !pShellDispatch) {
-            return false;
-        }
-
-        BSTR bFile = SysAllocString(exePath.c_str());
-        if (!bFile) {
-            pShellDispatch->Release();
-            return false;
-        }
-
-        VARIANT vArgs{};
-        VariantInit(&vArgs);
-        if (!arguments.empty()) {
-            vArgs.vt = VT_BSTR;
-            vArgs.bstrVal = SysAllocString(arguments.c_str());
-        }
-
-        VARIANT vDir{};
-        VariantInit(&vDir);
-        if (!workDir.empty()) {
-            vDir.vt = VT_BSTR;
-            vDir.bstrVal = SysAllocString(workDir.c_str());
-        }
-
-        VARIANT vVerb{};
-        VariantInit(&vVerb);
-        vVerb.vt = VT_BSTR;
-        vVerb.bstrVal = SysAllocString(L"open");
-
-        VARIANT vShow{};
-        VariantInit(&vShow);
-        vShow.vt = VT_I4;
-        vShow.lVal = SW_SHOWNORMAL;
-
-        AllowSetForegroundWindow(ASFW_ANY);
-#pragma push_macro("ShellExecute")
-#undef ShellExecute
-        hr = pShellDispatch->ShellExecute(bFile, vArgs, vDir, vVerb, vShow);
-#pragma pop_macro("ShellExecute")
-
-        SysFreeString(bFile);
-        VariantClear(&vArgs);
-        VariantClear(&vDir);
-        VariantClear(&vVerb);
-        VariantClear(&vShow);
-        pShellDispatch->Release();
-
-        return SUCCEEDED(hr);
-    }
-
-    void launchLepExe("""
-    if helper_anchor not in cpp:
-        raise RuntimeError(f"Expected launchLepExe anchor not found in {cpp_path}")
-    cpp = cpp.replace(helper_anchor, helper_code, 1)
-
-    launch_anchor = "        std::wstring cmdLine = quoteCommandLineArg(targetExe.wstring());"
-    launch_insert = (
-        "        if (isRunningInPackage() && launchViaDesktopExplorer(targetExe.wstring(), arguments, appDir.wstring())) {\n"
-        "            return;\n"
-        "        }\n\n"
-        "        std::wstring cmdLine = quoteCommandLineArg(targetExe.wstring());"
+    body = match.group(2)
+    sep = "" if body.endswith("\n") else "\n"
+    updated = (
+        shell_toml[: match.start(2)]
+        + body
+        + sep
+        + '  "-loleaut32",\n'
+        + shell_toml[match.start(3) :]
     )
-    if launch_anchor not in cpp:
-        raise RuntimeError(f"Expected cmdLine anchor not found in {cpp_path}")
-    cpp = cpp.replace(launch_anchor, launch_insert, 1)
+    re_parsed = tomllib.loads(updated)
+    new_ldflags = re_parsed.get("target", {}).get("windows", {}).get("build", {}).get("ldflags", [])
+    if "-loleaut32" not in new_ldflags:
+        raise RuntimeError(f"Failed to verify -loleaut32 in updated {shell_toml_path}")
+    shell_toml_path.write_text(updated, encoding="utf-8")
+    print(f"[patch] Linked oleaut32 in {shell_toml_path.name}", flush=True)
 
-    cpp_path.write_text(cpp, encoding="utf-8")
-    print(f"[patch] Patched {cpp_path.name} with Desktop Explorer package-breakaway launch", flush=True)
 
+def apply_shell_ext_patch(upstream_dir: Path, patches_dir: Path = kPatchesDir) -> None:
+    """Copy standalone ARM64 headers into LEPShellExt/ and apply minimal git patch."""
+    shell_dir = upstream_dir / "LEPShellExt"
+    for filename in ("Arm64CompatIncludes.hpp", "Arm64Compat.inl"):
+        src = patches_dir / filename
+        if not src.is_file():
+            raise FileNotFoundError(f"Missing standalone patch header: {src}")
+        shutil.copy2(src, shell_dir / filename)
+        print(f"[patch] Staged {filename} -> LEPShellExt/{filename}", flush=True)
 
-def patch_shell_ext_for_arm64_x86_compat(upstream_dir: Path) -> None:
-    """Auto-enable ARM64CHPEDISABLED in HKCU AppCompatFlags\\Layers for x86 targets.
+    patch_file = patches_dir / "0001-arm64-shellext-hooks.patch"
+    if not patch_file.is_file():
+        raise FileNotFoundError(f"Missing git patch file: {patch_file}")
 
-    Before launching a 32-bit x86 executable via the right-click menu on Windows
-    on ARM, automatically merge ARM64CHPEDISABLED into HKCU\\...\\AppCompatFlags\\Layers
-    for both LEPHelper_x86.exe and the resolved target x86 executable. Strictly
-    checks PE Machine == IMAGE_FILE_MACHINE_I386 (PeArch::X86) so x64 / ARM64
-    binaries are never touched, and skips executables under %SystemRoot%.
-    """
-    cpp_path = upstream_dir / "LEPShellExt" / "ExplorerCommand.cpp"
-    cpp = cpp_path.read_text(encoding="utf-8")
-    if "prepareArm64X86CompatIfNeeded" in cpp:
-        print(f"[patch] {cpp_path.name} already contains ARM64 x86 CHPE compat patch", flush=True)
+    # Skip cleanly if already applied (e.g. re-running on an already-patched checkout)
+    rev_check = subprocess.run(
+        ["git", "apply", "--reverse", "--check", "--ignore-whitespace", str(patch_file)],
+        cwd=upstream_dir,
+        capture_output=True,
+        text=True,
+    )
+    if rev_check.returncode == 0:
+        print(f"[patch] {patch_file.name} already applied", flush=True)
         return
 
-    helper_anchor = "    void launchLepExe("
-    helper_code = """    bool isUnderWindowsDirectory(const fs::path& filePath)
-    {
-        wchar_t winDirBuf[MAX_PATH]{};
-        const UINT len = GetWindowsDirectoryW(winDirBuf, MAX_PATH);
-        if (len == 0 || len >= MAX_PATH) {
-            return false;
-        }
-        std::wstring winDir = toLowerW(std::wstring(winDirBuf, len));
-        while (!winDir.empty() && (winDir.back() == L'\\\\' || winDir.back() == L'/')) {
-            winDir.pop_back();
-        }
-        std::wstring target = toLowerW(filePath.wstring());
-        return target.size() > winDir.size() &&
-            target.starts_with(winDir) &&
-            (target[winDir.size()] == L'\\\\' || target[winDir.size()] == L'/');
-    }
+    fwd_check = subprocess.run(
+        ["git", "apply", "--check", "--ignore-whitespace", str(patch_file)],
+        cwd=upstream_dir,
+        capture_output=True,
+        text=True,
+    )
+    if fwd_check.returncode != 0:
+        raise RuntimeError(
+            f"Patch {patch_file.name} failed to apply cleanly against upstream "
+            f"LEPShellExt/ExplorerCommand.cpp (upstream may have refactored it).\n"
+            f"git apply stderr:\n{fwd_check.stderr.strip()}"
+        )
 
-    bool ensureArm64ChpeDisabledForExe(const fs::path& exePath)
-    {
-        std::error_code ec;
-        fs::path absPath = fs::absolute(exePath, ec);
-        if (ec || absPath.empty()) {
-            absPath = exePath;
-        }
-        absPath.make_preferred();
-        if (!fs::is_regular_file(absPath, ec)) {
-            return false;
-        }
-        if (detectPeArchitecture(absPath) != PeArch::X86) {
-            return false;
-        }
-        if (isUnderWindowsDirectory(absPath)) {
-            return false;
-        }
+    run_cmd(["git", "apply", "--ignore-whitespace", str(patch_file)], upstream_dir)
+    print(f"[patch] Applied {patch_file.name}", flush=True)
 
-        const std::wstring valueName = absPath.wstring();
-        constexpr const wchar_t* kLayersSubKey =
-            L"Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\AppCompatFlags\\\\Layers";
-        constexpr std::wstring_view kFlag = L"ARM64CHPEDISABLED";
 
-        HKEY hKey = nullptr;
-        const LONG openRc = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            kLayersSubKey,
-            0, nullptr, 0,
-            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
-            nullptr, &hKey, nullptr);
-        if (openRc != ERROR_SUCCESS || !hKey) {
-            return false;
-        }
-
-        std::wstring existing;
-        DWORD regType = 0;
-        DWORD byteLen = 0;
-        if (RegQueryValueExW(hKey, valueName.c_str(), nullptr, &regType, nullptr, &byteLen) == ERROR_SUCCESS &&
-            (regType == REG_SZ || regType == REG_EXPAND_SZ) &&
-            byteLen >= sizeof(wchar_t))
-        {
-            std::wstring buf(byteLen / sizeof(wchar_t), L'\\0');
-            if (RegQueryValueExW(
-                    hKey, valueName.c_str(), nullptr, &regType,
-                    reinterpret_cast<BYTE*>(buf.data()), &byteLen) == ERROR_SUCCESS)
-            {
-                while (!buf.empty() && buf.back() == L'\\0') {
-                    buf.pop_back();
-                }
-                existing = std::move(buf);
-            }
-        }
-
-        bool alreadySet = false;
-        for (size_t pos = 0; pos < existing.size(); ) {
-            while (pos < existing.size() && (existing[pos] == L' ' || existing[pos] == L'\\t')) {
-                ++pos;
-            }
-            const size_t start = pos;
-            while (pos < existing.size() && existing[pos] != L' ' && existing[pos] != L'\\t') {
-                ++pos;
-            }
-            if (pos > start && equalsIgnoreCaseW(std::wstring_view(existing).substr(start, pos - start), kFlag)) {
-                alreadySet = true;
-                break;
-            }
-        }
-
-        bool ok = true;
-        if (!alreadySet) {
-            std::wstring updated = trimW(existing);
-            if (updated.empty()) {
-                updated = L"~ ARM64CHPEDISABLED";
-            }
-            else {
-                updated += L" ARM64CHPEDISABLED";
-            }
-            const DWORD writeBytes = static_cast<DWORD>((updated.size() + 1) * sizeof(wchar_t));
-            ok = (RegSetValueExW(
-                hKey, valueName.c_str(), 0, REG_SZ,
-                reinterpret_cast<const BYTE*>(updated.c_str()), writeBytes) == ERROR_SUCCESS);
-        }
-
-        RegCloseKey(hKey);
-        return ok;
-    }
-
-    void prepareArm64X86CompatIfNeeded(const fs::path& appDir, const fs::path& targetPath)
-    {
-        if (targetPath.empty()) {
-            return;
-        }
-        std::error_code ec;
-        fs::path actualTarget = fs::absolute(targetPath, ec);
-        if (ec || actualTarget.empty()) {
-            actualTarget = targetPath;
-        }
-        if (equalsIgnoreCaseW(actualTarget.extension().wstring(), L".lnk")) {
-            if (const auto lnk = resolveShortcutTarget(actualTarget); lnk && !lnk->targetPath.empty()) {
-                actualTarget = lnk->targetPath;
-            }
-        }
-        fs::path executable = actualTarget;
-        if (!equalsIgnoreCaseW(actualTarget.extension().wstring(), L".exe")) {
-            if (const auto assoc = resolveFileAssociation(actualTarget); assoc && !assoc->executablePath.empty()) {
-                executable = assoc->executablePath;
-            }
-            else {
-                return;
-            }
-        }
-        if (detectPeArchitecture(executable) != PeArch::X86) {
-            return;
-        }
-        ensureArm64ChpeDisabledForExe(appDir / L"LEPHelper_x86.exe");
-        ensureArm64ChpeDisabledForExe(executable);
-    }
-
-    void launchLepExe("""
-    if helper_anchor not in cpp:
-        raise RuntimeError(f"Expected launchLepExe anchor not found in {cpp_path}")
-    cpp = cpp.replace(helper_anchor, helper_code, 1)
-
-    global_anchor = """            case SubAction::RunWithGlobalProfile:
-                if (!target.empty()) {
-                    launchLepExe("""
-    global_replace = """            case SubAction::RunWithGlobalProfile:
-                if (!target.empty()) {
-                    prepareArm64X86CompatIfNeeded(m_appDir, target);
-                    launchLepExe("""
-    if global_anchor not in cpp:
-        raise RuntimeError(f"Expected RunWithGlobalProfile anchor not found in {cpp_path}")
-    cpp = cpp.replace(global_anchor, global_replace, 1)
-
-    app_anchor = """            case SubAction::RunWithAppProfile:
-                if (!target.empty()) {
-                    if (!m_spec.profileName.empty()) {"""
-    app_replace = """            case SubAction::RunWithAppProfile:
-                if (!target.empty()) {
-                    prepareArm64X86CompatIfNeeded(m_appDir, target);
-                    if (!m_spec.profileName.empty()) {"""
-    if app_anchor not in cpp:
-        raise RuntimeError(f"Expected RunWithAppProfile anchor not found in {cpp_path}")
-    cpp = cpp.replace(app_anchor, app_replace, 1)
-
-    cpp_path.write_text(cpp, encoding="utf-8")
-    print(f"[patch] Patched {cpp_path.name} with auto ARM64CHPEDISABLED for x86 targets", flush=True)
+def write_auto_chpe_config(upstream_dir: Path, enabled: bool) -> None:
+    """Write Arm64PatchConfig.hpp toggle and touch ExplorerCommand.cpp to force rebuild."""
+    shell_dir = upstream_dir / "LEPShellExt"
+    config_path = shell_dir / "Arm64PatchConfig.hpp"
+    flag_val = 1 if enabled else 0
+    config_path.write_text(
+        f"#pragma once\n#define LEP_ARM64_AUTO_CHPE {flag_val}\n",
+        encoding="utf-8",
+    )
+    cpp_path = shell_dir / "ExplorerCommand.cpp"
+    now = max(time.time(), cpp_path.stat().st_mtime + 2.0)
+    os.utime(cpp_path, (now, now))
+    print(f"[patch] Set LEP_ARM64_AUTO_CHPE={flag_val} in {config_path.name}", flush=True)
 
 
 def find_built_dll(upstream_dir: Path) -> Path:
@@ -540,8 +246,11 @@ def find_built_dll(upstream_dir: Path) -> Path:
 
 
 def extract_manifest_publisher(manifest_text: str) -> str:
-    match = re.search(r'Publisher\s*=\s*"([^"]+)"', manifest_text)
-    return match.group(1) if match else kDefaultPublisher
+    root = ET.fromstring(manifest_text)
+    identity = root.find(f"{{{kAppxNs}}}Identity")
+    if identity is not None and identity.get("Publisher"):
+        return identity.attrib["Publisher"]
+    return kDefaultPublisher
 
 
 def prepare_signing_cert(
@@ -599,57 +308,46 @@ def patch_sparse_manifest_for_arm64(
     manifest_src: Path,
     disable_reg_virtualization: bool,
 ) -> str:
-    """Rewrite sparse AppxManifest to ARM64 and optionally disable HKCU write virtualization."""
-    arm64_manifest, replaced = re.subn(
-        r'ProcessorArchitecture\s*=\s*"x64"',
-        'ProcessorArchitecture="arm64"',
-        manifest_text,
-        count=1,
-    )
-    if replaced != 1:
-        raise RuntimeError(
-            f'Failed to rewrite ProcessorArchitecture="x64" -> "arm64" in {manifest_src}'
-        )
+    """Rewrite sparse AppxManifest via XML DOM to ARM64 and optionally disable HKCU virtualization."""
+    for _event, (prefix, uri) in ET.iterparse(io.StringIO(manifest_text), events=("start-ns",)):
+        ET.register_namespace(prefix, uri)
+    if disable_reg_virtualization:
+        ET.register_namespace("desktop6", kDesktop6Ns)
 
-    if not disable_reg_virtualization:
-        return arm64_manifest
+    root = ET.fromstring(manifest_text)
+    identity = root.find(f"{{{kAppxNs}}}Identity")
+    if identity is None:
+        raise RuntimeError(f"Missing <Identity> element in {manifest_src}")
+    identity.set("ProcessorArchitecture", "arm64")
 
-    if "xmlns:desktop6=" not in arm64_manifest:
-        ns_anchor = 'xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"'
-        if ns_anchor not in arm64_manifest:
-            raise RuntimeError(f"Expected desktop5 namespace anchor not found in {manifest_src}")
-        arm64_manifest = arm64_manifest.replace(
-            ns_anchor,
-            ns_anchor
-            + '\n  xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"',
-            1,
-        )
+    if disable_reg_virtualization:
+        ign = root.get("IgnorableNamespaces", "")
+        ign_tokens = ign.split()
+        if "desktop6" not in ign_tokens:
+            ign_tokens.append("desktop6")
+            root.set("IgnorableNamespaces", " ".join(ign_tokens))
 
-    ign_match = re.search(r'IgnorableNamespaces\s*=\s*"([^"]+)"', arm64_manifest)
-    if not ign_match:
-        raise RuntimeError(f"Expected IgnorableNamespaces attribute not found in {manifest_src}")
-    ign_tokens = ign_match.group(1).split()
-    if "desktop6" not in ign_tokens:
-        ign_tokens.append("desktop6")
-        arm64_manifest = (
-            arm64_manifest[: ign_match.start(1)]
-            + " ".join(ign_tokens)
-            + arm64_manifest[ign_match.end(1) :]
-        )
+        props = root.find(f"{{{kAppxNs}}}Properties")
+        if props is None:
+            raise RuntimeError(f"Missing <Properties> element in {manifest_src}")
 
-    if "RegistryWriteVirtualization" not in arm64_manifest:
-        # Must precede uap10:AllowExternalContent per Windows 10/11 AppxManifest XSD sequence.
-        ext_anchor = "<uap10:AllowExternalContent>"
-        if ext_anchor not in arm64_manifest:
-            raise RuntimeError(f"Expected {ext_anchor} anchor not found in {manifest_src}")
-        arm64_manifest = arm64_manifest.replace(
-            ext_anchor,
-            "<desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>\n    "
-            + ext_anchor,
-            1,
-        )
+        reg_virt_tag = f"{{{kDesktop6Ns}}}RegistryWriteVirtualization"
+        existing_elem = props.find(reg_virt_tag)
+        if existing_elem is not None:
+            existing_elem.text = "disabled"
+        else:
+            reg_virt_elem = ET.Element(reg_virt_tag)
+            reg_virt_elem.text = "disabled"
+            # Must precede uap10:AllowExternalContent per Windows 10/11 AppxManifest XSD sequence.
+            allow_ext_tag = f"{{{kUap10Ns}}}AllowExternalContent"
+            insert_idx = next(
+                (idx for idx, child in enumerate(props) if child.tag == allow_ext_tag),
+                len(props),
+            )
+            props.insert(insert_idx, reg_virt_elem)
 
-    return arm64_manifest
+    ET.indent(root, space="  ")
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True).decode("utf-8") + "\n"
 
 
 def build_arm64_sparse_package(
@@ -716,19 +414,20 @@ def build_arm64_sparse_package(
     # Verify the generated MSIX matches expected architecture and virtualization setting
     with zipfile.ZipFile(msix_out, "r") as zf:
         packed_manifest = zf.read("AppxManifest.xml").decode("utf-8")
-        if 'ProcessorArchitecture="arm64"' not in packed_manifest:
+        packed_root = ET.fromstring(packed_manifest)
+        packed_id = packed_root.find(f"{{{kAppxNs}}}Identity")
+        if packed_id is None or packed_id.get("ProcessorArchitecture") != "arm64":
             raise RuntimeError(
-                f"Packed MSIX ({variant}) AppxManifest.xml does not contain arm64 architecture"
+                f"Packed MSIX ({variant}) AppxManifest.xml does not have ProcessorArchitecture='arm64'"
             )
-        has_reg_virt = (
-            "<desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>"
-            in packed_manifest
+        reg_virt_elem = packed_root.find(
+            f"{{{kAppxNs}}}Properties/{{{kDesktop6Ns}}}RegistryWriteVirtualization"
         )
-        if disable_reg_virtualization and not has_reg_virt:
+        if disable_reg_virtualization and (reg_virt_elem is None or reg_virt_elem.text != "disabled"):
             raise RuntimeError(
                 f"Packed MSIX ({variant}) AppxManifest.xml does not disable RegistryWriteVirtualization"
             )
-        if not disable_reg_virtualization and "RegistryWriteVirtualization" in packed_manifest:
+        if not disable_reg_virtualization and reg_virt_elem is not None:
             raise RuntimeError(
                 f"Packed MSIX ({variant}) AppxManifest.xml unexpectedly contains RegistryWriteVirtualization"
             )
@@ -814,10 +513,12 @@ def main(argv: list[str] | None = None) -> int:
         work_dir / "signing", publisher, args.pfx_base64, args.pfx_password
     )
 
-    # Variant 1: Standard (ARM64 native ShellExt + Desktop Explorer breakaway, no auto-CHPE)
-    print(f"=== [1/2] Building standard lep-shell-ext for {kTargetTriple} ({args.profile}) ===", flush=True)
     patch_mcpp_toml_for_arm64(upstream_dir)
-    patch_shell_ext_for_package_breakaway(upstream_dir)
+    apply_shell_ext_patch(upstream_dir)
+
+    # Variant 1: Standard (ARM64 native ShellExt + Desktop Explorer breakaway, no auto-CHPE)
+    print(f"\n=== [1/2] Building standard lep-shell-ext for {kTargetTriple} ({args.profile}) ===", flush=True)
+    write_auto_chpe_config(upstream_dir, enabled=False)
     run_mcpp_build(upstream_dir, args.profile)
 
     standard_dll = standard_dir / "LEPShellExt.dll"
@@ -838,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Variant 2: Auto-CHPE (Standard + automatic HKCU ARM64CHPEDISABLED for x86 targets)
     print(f"\n=== [2/2] Building auto-CHPE lep-shell-ext for {kTargetTriple} ({args.profile}) ===", flush=True)
-    patch_shell_ext_for_arm64_x86_compat(upstream_dir)
+    write_auto_chpe_config(upstream_dir, enabled=True)
     run_mcpp_build(upstream_dir, args.profile)
 
     autochpe_dll = autochpe_dir / "LEPShellExt.dll"
